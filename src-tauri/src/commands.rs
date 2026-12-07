@@ -459,7 +459,7 @@ pub fn queue_get(state: S<'_>) -> AppResult<queue::QueueSnapshot> {
 }
 
 #[tauri::command]
-pub fn queue_replace(state: S<'_>, track_ids: Vec<String>, start_index: usize) -> AppResult<queue::QueueSnapshot> {
+pub fn queue_replace(state: S<'_>, track_ids: Vec<String>, start_index: Option<usize>) -> AppResult<queue::QueueSnapshot> {
     queue::replace(&state.conn(), &track_ids, start_index)
 }
 
@@ -508,6 +508,10 @@ pub fn queue_advance(state: S<'_>, direction: String, user_initiated: bool) -> A
             return Ok(s);
         }
     }
+    // Repeat all with shuffle: each new round gets a fresh order.
+    if direction == "next" && st.shuffle && len > 1 && cur == Some(len - 1) && next == Some(0) {
+        queue::reshuffle_for_new_round(&conn)?;
+    }
     queue::save_state(&conn, &st)?;
     queue::snapshot(&conn)
 }
@@ -525,28 +529,10 @@ pub fn queue_set_current(state: S<'_>, index: usize) -> AppResult<queue::QueueSn
     queue::snapshot(&conn)
 }
 
-/// Shuffle the items after the current one (the current track keeps playing).
+/// Turn shuffle on or off; see `queue::set_shuffle`.
 #[tauri::command]
-pub fn queue_shuffle_upcoming(state: S<'_>) -> AppResult<queue::QueueSnapshot> {
-    let conn = state.conn();
-    let snap = queue::snapshot(&conn)?;
-    let mut ids: Vec<String> = snap.items.iter().map(|t| t.id.clone()).collect();
-    let start = snap.state.current_index.map(|c| c + 1).unwrap_or(0);
-    if start < ids.len() {
-        let tail = &mut ids[start..];
-        for i in (1..tail.len()).rev() {
-            let r = uuid::Uuid::new_v4().as_u128();
-            let j = (r % (i as u128 + 1)) as usize;
-            tail.swap(i, j);
-        }
-    }
-    let cur = snap.state.current_index.unwrap_or(0);
-    let s = queue::replace(&conn, &ids, cur)?;
-    let mut st = snap.state;
-    st.shuffle = true;
-    queue::save_state(&conn, &st)?;
-    let _ = s;
-    queue::snapshot(&conn)
+pub fn queue_set_shuffle(state: S<'_>, on: bool) -> AppResult<queue::QueueSnapshot> {
+    queue::set_shuffle(&state.conn(), on)
 }
 
 #[tauri::command]

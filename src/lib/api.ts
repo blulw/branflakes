@@ -86,7 +86,7 @@ export const api = {
 
   // queue
   getQueue: () => call<T.QueueSnapshot>("queue_get"),
-  replaceQueue: (trackIds: string[], startIndex: number) => call<T.QueueSnapshot>("queue_replace", { trackIds, startIndex }),
+  replaceQueue: (trackIds: string[], startIndex: number | null) => call<T.QueueSnapshot>("queue_replace", { trackIds, startIndex }),
   addToQueue: (trackIds: string[], playNext: boolean) => call<T.QueueSnapshot>("queue_add", { trackIds, playNext }),
   removeFromQueue: (position: number) => call<T.QueueSnapshot>("queue_remove", { position }),
   moveInQueue: (from: number, to: number) => call<T.QueueSnapshot>("queue_move", { from, to }),
@@ -94,7 +94,7 @@ export const api = {
   advanceQueue: (direction: "next" | "previous", userInitiated: boolean) =>
     call<T.QueueSnapshot>("queue_advance", { direction, userInitiated }),
   setQueueCurrent: (index: number) => call<T.QueueSnapshot>("queue_set_current", { index }),
-  shuffleUpcoming: () => call<T.QueueSnapshot>("queue_shuffle_upcoming"),
+  setShuffle: (on: boolean) => call<T.QueueSnapshot>("queue_set_shuffle", { on }),
   savePlaybackState: (value: T.PlaybackState) => call<void>("playback_save_state", { value }),
 
   // providers & settings

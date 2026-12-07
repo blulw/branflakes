@@ -306,7 +306,7 @@ export function PlaylistView({ id }: { id: string }) {
               size="sm"
               disabled={!displayed.length}
               onClick={() => {
-                void playTracks(displayed, 0);
+                void playTracks(displayed, null);
                 markPlayed();
               }}
             >
