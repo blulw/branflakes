@@ -212,7 +212,7 @@ export function Transport({ large = false }: { large?: boolean }) {
   return (
     <div className={cn("flex min-w-0 flex-col items-center", large ? "w-full gap-3" : "gap-1")}>
       <div className={cn("flex items-center", large ? "gap-3" : "gap-1")}>
-        <Ctl state={{ enabled: st.queue.length > 1 }} label={st.shuffle ? "Shuffle on (click to turn off)" : "Shuffle upcoming"} onClick={() => void st.toggleShuffle()} className={cn(btn, st.shuffle && "text-primary")}>
+        <Ctl state={{ enabled: true }} label={st.shuffle ? "Shuffle on (click to turn off)" : "Shuffle"} onClick={() => void st.toggleShuffle()} className={cn(btn, st.shuffle && "text-primary")}>
           <Shuffle className="size-4" />
         </Ctl>
         <Ctl state={c.previous} label="Previous" onClick={() => void st.previous()} className={btn}>

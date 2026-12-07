@@ -86,10 +86,23 @@ pub fn save_state(conn: &Connection, s: &PlaybackState) -> AppResult<()> {
     Ok(())
 }
 
-pub fn track_ids(conn: &Connection) -> AppResult<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT track_id FROM queue_items ORDER BY position")?;
-    let rows = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+/// A queue entry: its track and its place in the unshuffled order.
+#[derive(Debug, Clone)]
+struct Item {
+    id: String,
+    key: i64,
+}
+
+fn load_items(conn: &Connection) -> AppResult<Vec<Item>> {
+    let mut stmt = conn.prepare("SELECT track_id, order_key FROM queue_items ORDER BY position")?;
+    let rows = stmt
+        .query_map([], |r| Ok(Item { id: r.get(0)?, key: r.get(1)? }))?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+pub fn track_ids(conn: &Connection) -> AppResult<Vec<String>> {
+    Ok(load_items(conn)?.into_iter().map(|i| i.id).collect())
 }
 
 pub fn snapshot(conn: &Connection) -> AppResult<QueueSnapshot> {
@@ -101,13 +114,16 @@ pub fn snapshot(conn: &Connection) -> AppResult<QueueSnapshot> {
     Ok(QueueSnapshot { items, state })
 }
 
-fn write_items(conn: &Connection, ids: &[String], current: Option<usize>) -> AppResult<()> {
+/// Write the queue. While shuffle is off the unshuffled order is the queue
+/// order itself, so every key is reset to its position.
+fn write_items(conn: &Connection, items: &[Item], current: Option<usize>) -> AppResult<()> {
+    let shuffled = get_state(conn)?.shuffle;
     let tx = conn.unchecked_transaction()?;
     tx.execute("DELETE FROM queue_items", [])?;
-    for (i, id) in ids.iter().enumerate() {
+    for (i, it) in items.iter().enumerate() {
         tx.execute(
-            "INSERT INTO queue_items (position, track_id) VALUES (?1, ?2)",
-            params![i as i64, id],
+            "INSERT INTO queue_items (position, track_id, order_key) VALUES (?1, ?2, ?3)",
+            params![i as i64, it.id, if shuffled { it.key } else { i as i64 }],
         )?;
     }
     tx.execute(
@@ -118,60 +134,95 @@ fn write_items(conn: &Connection, ids: &[String], current: Option<usize>) -> App
     Ok(())
 }
 
-/// Replace the queue and start at `start_index`.
-pub fn replace(conn: &Connection, ids: &[String], start_index: usize) -> AppResult<QueueSnapshot> {
-    let current = if ids.is_empty() { None } else { Some(start_index.min(ids.len() - 1)) };
-    write_items(conn, ids, current)?;
+fn random_below(n: usize) -> usize {
+    (uuid::Uuid::new_v4().as_u128() % n as u128) as usize
+}
+
+/// Fisher-Yates shuffle in place.
+fn shuffle_items(items: &mut [Item]) {
+    for i in (1..items.len()).rev() {
+        items.swap(i, random_below(i + 1));
+    }
+}
+
+/// Replace the queue. `start_index` is the track the user picked; `None`
+/// means "play from the top" (or anywhere, when shuffle is on). With shuffle
+/// on the picked track plays first and the rest follow in random order.
+pub fn replace(conn: &Connection, ids: &[String], start_index: Option<usize>) -> AppResult<QueueSnapshot> {
+    let mut items: Vec<Item> = ids.iter().enumerate().map(|(i, id)| Item { id: id.clone(), key: i as i64 }).collect();
+    let current = if items.is_empty() {
+        None
+    } else if get_state(conn)?.shuffle {
+        match start_index {
+            Some(i) => {
+                let last = items.len() - 1;
+                items.swap(0, i.min(last));
+                shuffle_items(&mut items[1..]);
+            }
+            None => shuffle_items(&mut items),
+        }
+        Some(0)
+    } else {
+        Some(start_index.unwrap_or(0).min(items.len() - 1))
+    };
+    write_items(conn, &items, current)?;
     conn.execute("UPDATE playback_state SET position_ms = 0 WHERE id = 1", [])?;
     snapshot(conn)
 }
 
 /// Append tracks, or insert them right after the current track when `play_next`.
 pub fn add(conn: &Connection, new_ids: &[String], play_next: bool) -> AppResult<QueueSnapshot> {
-    let mut ids = track_ids(conn)?;
+    let mut items = load_items(conn)?;
     let state = get_state(conn)?;
-    let current = state.current_index.filter(|i| *i < ids.len());
+    let current = state.current_index.filter(|i| *i < items.len());
+    let n = new_ids.len() as i64;
     if play_next {
         let at = current.map(|i| i + 1).unwrap_or(0);
+        // In the unshuffled order they also go right after the current track.
+        let first_key = current.map(|i| items[i].key + 1).unwrap_or(0);
+        for it in items.iter_mut().filter(|it| it.key >= first_key) {
+            it.key += n;
+        }
         for (k, id) in new_ids.iter().enumerate() {
-            ids.insert(at + k, id.clone());
+            items.insert(at + k, Item { id: id.clone(), key: first_key + k as i64 });
         }
     } else {
-        ids.extend(new_ids.iter().cloned());
+        let base = items.iter().map(|i| i.key + 1).max().unwrap_or(0);
+        items.extend(new_ids.iter().enumerate().map(|(k, id)| Item { id: id.clone(), key: base + k as i64 }));
     }
-    let current = current.or(if ids.is_empty() { None } else { Some(0) });
-    write_items(conn, &ids, current)?;
+    let current = current.or(if items.is_empty() { None } else { Some(0) });
+    write_items(conn, &items, current)?;
     snapshot(conn)
 }
 
 pub fn remove_at(conn: &Connection, position: usize) -> AppResult<QueueSnapshot> {
-    let mut ids = track_ids(conn)?;
-    if position >= ids.len() {
+    let mut items = load_items(conn)?;
+    if position >= items.len() {
         return Err(AppError::InvalidInput(format!("position {position} out of range")));
     }
-    ids.remove(position);
+    items.remove(position);
     let current = get_state(conn)?.current_index.and_then(|c| {
-        if ids.is_empty() {
+        if items.is_empty() {
             None
         } else if position < c {
             Some(c - 1)
         } else {
-            Some(c.min(ids.len() - 1))
+            Some(c.min(items.len() - 1))
         }
     });
-    write_items(conn, &ids, current)?;
+    write_items(conn, &items, current)?;
     snapshot(conn)
 }
 
 pub fn move_item(conn: &Connection, from: usize, to: usize) -> AppResult<QueueSnapshot> {
-    let mut ids = track_ids(conn)?;
-    if from >= ids.len() || to >= ids.len() {
+    let mut items = load_items(conn)?;
+    if from >= items.len() || to >= items.len() {
         return Err(AppError::InvalidInput("position out of range".into()));
     }
-    let item = ids.remove(from);
-    ids.insert(to, item);
+    let item = items.remove(from);
+    items.insert(to, item);
     let current = get_state(conn)?.current_index.map(|c| moved_index(c, from, to));
-    write_items(conn, &ids, current)?;
+    write_items(conn, &items, current)?;
     snapshot(conn)
 }
 
@@ -186,6 +237,41 @@ pub fn moved_index(c: usize, from: usize, to: usize) -> usize {
     } else {
         c
     }
+}
+
+/// Turn shuffle on (shuffles everything after the current track) or off
+/// (restores the unshuffled order; the current track keeps playing).
+pub fn set_shuffle(conn: &Connection, on: bool) -> AppResult<QueueSnapshot> {
+    let mut state = get_state(conn)?;
+    let mut items = load_items(conn)?;
+    let current = state.current_index.filter(|i| *i < items.len());
+    state.shuffle = on;
+    save_state(conn, &state)?;
+    let current = if on {
+        shuffle_items(&mut items[current.map_or(0, |c| c + 1)..]);
+        current
+    } else {
+        let cur_key = current.map(|c| items[c].key);
+        items.sort_by_key(|i| i.key);
+        cur_key.and_then(|k| items.iter().position(|i| i.key == k))
+    };
+    write_items(conn, &items, current)?;
+    snapshot(conn)
+}
+
+/// Shuffle the whole queue again for another round (repeat all + shuffle),
+/// never starting with the track that just finished.
+pub fn reshuffle_for_new_round(conn: &Connection) -> AppResult<()> {
+    let mut items = load_items(conn)?;
+    let Some(last) = get_state(conn)?.current_index.and_then(|c| items.get(c)).map(|i| i.id.clone()) else {
+        return Ok(());
+    };
+    shuffle_items(&mut items);
+    if items.len() > 1 && items[0].id == last {
+        let j = 1 + random_below(items.len() - 1);
+        items.swap(0, j);
+    }
+    write_items(conn, &items, Some(0))
 }
 
 pub fn clear(conn: &Connection) -> AppResult<QueueSnapshot> {
@@ -244,7 +330,7 @@ mod tests {
     fn queue_persists_and_tracks_current_index() {
         let conn = open_in_memory().unwrap();
         let ids = three(&conn);
-        let s = replace(&conn, &ids, 1).unwrap();
+        let s = replace(&conn, &ids, Some(1)).unwrap();
         assert_eq!(s.items.len(), 3);
         assert_eq!(s.state.current_index, Some(1));
 
@@ -264,6 +350,84 @@ mod tests {
         let s = clear(&conn).unwrap();
         assert!(s.items.is_empty());
         assert_eq!(s.state.current_index, None);
+    }
+
+    fn many(conn: &Connection, n: usize) -> Vec<String> {
+        (0..n)
+            .map(|i| upsert_track(conn, Source::Local, &sample(&format!("/{i}"), &i.to_string(), "a", "b"), true).unwrap())
+            .collect()
+    }
+
+    fn order(s: &QueueSnapshot) -> Vec<String> {
+        s.items.iter().map(|t| t.id.clone()).collect()
+    }
+
+    fn sorted(mut v: Vec<String>) -> Vec<String> {
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn shuffle_applies_to_new_queues_and_restores_order() {
+        let conn = open_in_memory().unwrap();
+        let ids = many(&conn, 30);
+
+        // Shuffle on before anything is playing.
+        set_shuffle(&conn, true).unwrap();
+
+        // A new queue from a picked track: that track plays first, the rest are shuffled.
+        let s = replace(&conn, &ids, Some(5)).unwrap();
+        assert!(s.state.shuffle);
+        assert_eq!(s.state.current_index, Some(0));
+        assert_eq!(s.items[0].id, ids[5]);
+        assert_eq!(sorted(order(&s)), sorted(ids.clone()));
+        assert_ne!(order(&s), ids, "30 tracks should not stay in order");
+
+        // "Play" (no picked track) on another playlist is shuffled too, no re-toggle needed.
+        let s = replace(&conn, &ids, None).unwrap();
+        assert_eq!(sorted(order(&s)), sorted(ids.clone()));
+        assert_ne!(order(&s), ids);
+
+        // Play next while shuffled, then turn shuffle off: original order, the
+        // current track keeps playing and the play-next track follows it.
+        let s = add(&conn, &[ids[0].clone()], true).unwrap();
+        let playing = s.items[0].id.clone();
+        let s = set_shuffle(&conn, false).unwrap();
+        assert!(!s.state.shuffle);
+        let pos = ids.iter().position(|i| *i == playing).unwrap();
+        assert_eq!(s.items[s.state.current_index.unwrap()].id, playing);
+        let mut expected = ids.clone();
+        expected.insert(pos + 1, ids[0].clone());
+        assert_eq!(order(&s), expected);
+
+        // Shuffle off: new queues play in order from the picked track.
+        let s = replace(&conn, &ids, Some(3)).unwrap();
+        assert_eq!(order(&s), ids);
+        assert_eq!(s.state.current_index, Some(3));
+
+        // Turning it on mid-queue keeps what's already played and the current track.
+        let s = set_shuffle(&conn, true).unwrap();
+        assert_eq!(order(&s)[..4], ids[..4]);
+        assert_eq!(s.state.current_index, Some(3));
+        assert_eq!(sorted(order(&s)), sorted(ids.clone()));
+    }
+
+    #[test]
+    fn reshuffle_for_new_round_never_repeats_last_track_first() {
+        let conn = open_in_memory().unwrap();
+        let ids = many(&conn, 2);
+        set_shuffle(&conn, true).unwrap();
+        for _ in 0..20 {
+            let s = replace(&conn, &ids, Some(0)).unwrap();
+            let mut st = s.state.clone();
+            st.current_index = Some(1);
+            save_state(&conn, &st).unwrap();
+            let last = s.items[1].id.clone();
+            reshuffle_for_new_round(&conn).unwrap();
+            let s = snapshot(&conn).unwrap();
+            assert_ne!(s.items[0].id, last);
+            assert_eq!(s.state.current_index, Some(0));
+        }
     }
 
     #[test]

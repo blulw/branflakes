@@ -53,7 +53,8 @@ export interface PlayerState {
   init(): Promise<void>;
   refreshProviders(): Promise<void>;
   applySnapshot(s: QueueSnapshot): void;
-  playTracks(tracks: Track[], startIndex: number): Promise<void>;
+  /** `startIndex` is the track the user picked; `null` plays from the top (or a random track when shuffle is on). */
+  playTracks(tracks: Track[], startIndex: number | null): Promise<void>;
   playAt(index: number): Promise<void>;
   enqueue(tracks: Track[], playNext: boolean): Promise<void>;
   removeAt(position: number): Promise<void>;
@@ -70,8 +71,7 @@ export interface PlayerState {
   setVolume(v: number): Promise<void>;
   setNormalizeVolume(on: boolean): Promise<void>;
   cycleRepeat(): void;
-  shuffleUpcoming(): Promise<void>;
-  /** Shuffle on: shuffles what's upcoming. Shuffle off: just turns it off (the order stays). */
+  /** Shuffle on: shuffles what's upcoming, and every new queue. Shuffle off: restores the original order. */
   toggleShuffle(): Promise<void>;
   refreshSpotifyDevices(): Promise<void>;
   selectSpotifyDevice(id: string | null): Promise<void>;
@@ -389,7 +389,7 @@ export const usePlayer = create<PlayerState>((set, get) => {
     },
 
     applySnapshot(s) {
-      set({ queue: s.items, currentIndex: s.state.currentIndex });
+      set({ queue: s.items, currentIndex: s.state.currentIndex, shuffle: s.state.shuffle });
     },
 
     async playTracks(tracks, startIndex) {
@@ -564,18 +564,12 @@ export const usePlayer = create<PlayerState>((set, get) => {
       void persist();
     },
 
-    async shuffleUpcoming() {
-      get().applySnapshot(await api.shuffleUpcoming());
-      set({ shuffle: true });
-    },
-
     async toggleShuffle() {
-      if (get().shuffle) {
-        set({ shuffle: false });
-        await persist();
-        return;
+      try {
+        get().applySnapshot(await api.setShuffle(!get().shuffle));
+      } catch (e) {
+        toast.error(toApiError(e).message);
       }
-      await get().shuffleUpcoming();
     },
 
     async refreshSpotifyDevices() {

@@ -53,7 +53,7 @@ export function LibraryView({ artist, album, title }: { artist?: string; album?:
           <h1 className="truncate text-2xl font-semibold tracking-tight">{title ?? "Songs"}</h1>
           <p className="text-xs text-muted-foreground">{loading ? "Loading…" : `${tracks?.length ?? 0} tracks`}</p>
         </div>
-        <Button size="sm" disabled={!tracks?.length} onClick={() => tracks && void playTracks(tracks, 0)}>
+        <Button size="sm" disabled={!tracks?.length} onClick={() => tracks && void playTracks(tracks, null)}>
           <Play className="size-4 fill-current" /> Play
         </Button>
       </header>

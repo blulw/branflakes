@@ -176,7 +176,7 @@ pub fn run() {
             commands::queue_clear,
             commands::queue_advance,
             commands::queue_set_current,
-            commands::queue_shuffle_upcoming,
+            commands::queue_set_shuffle,
             commands::playback_save_state,
             commands::providers_status,
             commands::settings_get,

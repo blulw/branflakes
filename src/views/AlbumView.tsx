@@ -66,7 +66,7 @@ export function AlbumView({ route }: { route: AlbumRoute }) {
             {unavailable > 0 && <span className="text-destructive">{unavailable} unavailable (will be skipped)</span>}
           </p>
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            <Button size="sm" disabled={!tracks.length} onClick={() => void playTracks(tracks, 0)}>
+            <Button size="sm" disabled={!tracks.length} onClick={() => void playTracks(tracks, null)}>
               <Play className="size-4 fill-current" /> Play
             </Button>
             <AddToPlaylistMenu tracks={tracks} newPlaylistName={album} align="start">
